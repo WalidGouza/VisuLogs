@@ -1,0 +1,163 @@
+services:
+# --------------------------------------------------
+# ELASTICSEARCH: The Search & Storage Engine
+# --------------------------------------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.3
+    container_name: lighthouse-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=true
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m" # Restricts RAM usage to 512MB
+      - ELASTIC_PASSWORD=${ES_LOCAL_PASSWORD}
+      - xpack.security.http.ssl.enabled=false
+      - xpack.license.self_generated.type=basic
+      - xpack.ml.use_auto_machine_memory_percent=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl --output /dev/null --silent --head --fail -u elastic:${ES_LOCAL_PASSWORD} http://elasticsearch:9200",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    networks:
+      - elk-net
+# --------------------------------------------------
+# LOGSTASH: The Data Transformer & Router
+# --------------------------------------------------
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.17.3
+    container_name: lighthouse-logstash
+    environment:
+      - "LS_JAVA_OPTS=-Xms256m -Xmx256m" # Keeps Logstash lightweight
+      - xpack.monitoring.enabled=true
+      - xpack.monitoring.elasticsearch.hosts=http://elasticsearch:9200
+      - xpack.monitoring.elasticsearch.username=elastic
+      - xpack.monitoring.elasticsearch.password=${ES_LOCAL_PASSWORD}
+    healthcheck:
+      test: 
+        [
+          "CMD-SHELL",
+          "curl --silent http://logstash:9600"
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30  
+    ports:
+      - "5044:5044" # Port for Filebeat to send logs to
+      - "9600:9600" # Monitoring API
+    volumes:
+      - ./pipeline/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - elk-net
+# --------------------------------------------------
+# KIBANA: The Dashboard & UI
+# --------------------------------------------------
+  # kibana_settings:
+  #   image: docker.elastic.co/elasticsearch/elasticsearch:8.17.3
+  #   container_name: kibana_settings
+  #   restart: 'no'
+  #   command: >
+  #     bash -c '
+  #       echo "Setup the kibana_system password";
+  #       start_time=$$(date +%s);
+  #       timeout=60;
+  #       until curl -s -u "elastic:${ES_LOCAL_PASSWORD}" -X POST http://elasticsearch:9200/_security/user/kibana_system/_password -d "{\"password\":\"${KIBANA_LOCAL_PASSWORD}\"}" -H "Content-Type: application/json" | grep -q "^{}"; do
+  #         if [ $$(($$(date +%s) - $$start_time)) -ge $$timeout ]; then
+  #           echo "Error: Elasticsearch timeout";
+  #           exit 1;
+  #         fi;
+  #         sleep 2;
+  #       done;
+  #     '
+  #   depends_on:
+  #     elasticsearch:
+  #       condition: service_healthy
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.17.3
+    container_name: lighthouse-kibana
+    environment:
+      - SERVER_NAME=kibana
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_LOCAL_PASSWORD}
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - ELASTICSEARCH_PUBLICBASEURL=http://localhost:9200
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -s -I http://kibana:5601 | grep -q 'HTTP/1.1 302 Found'",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    ports:
+      - "5601:5601"
+    depends_on:
+      # kibana_settings:
+      #   condition: service_completed_successfully
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - elk-net
+
+# --------------------------------------------------
+# MOCK APP: Generates the "Fake" Traffic. To replace with real app in production
+# --------------------------------------------------
+  mock-app:
+    image: node:18-slim
+    container_name: lighthouse-mock-app
+    volumes:
+      - ./mock-app:/app
+      - log-data:/app/logs
+    working_dir: /app
+    command: node app.js
+
+# --------------------------------------------------
+# FILEBEAT: Ships the logs to Logstash
+# --------------------------------------------------
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.17.3
+    container_name: lighthouse-filebeat
+    user: root # Required to read logs from volume
+    command: ["--strict.perms=false", "-e"]
+    environment:
+      - LOG_PATH=/usr/share/filebeat/mock_logs/*.log
+      - LOG_TYPE=api_json
+      - SERVICE_NAME=billing-api
+      - APP_ENV=staging
+      - LOGSTASH_HOST=logstash # Name of your logstash service
+    volumes:
+      - ./filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - log-data:/usr/share/filebeat/mock_logs:ro
+    depends_on:
+      - logstash
+    networks:
+      - elk-net
+
+# --------------------------------------------------
+# VOLUMES & NETWORKS
+# --------------------------------------------------
+volumes:
+  es_data:
+    driver: local # Ensures Elasticsearch data survives container restarts
+  log-data: # Shared volume between Mock App and Filebeat
+
+networks:
+  elk-net:
+    driver: bridge

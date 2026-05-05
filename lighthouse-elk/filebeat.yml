@@ -1,0 +1,24 @@
+filebeat.inputs:
+- type: filestream
+  id: lighthouse-service-logs
+  enabled: true
+  # 1. Path to the log files
+  paths:
+    - "${LOG_PATH:/usr/share/filebeat/mock_logs/*.log}"
+  
+  # 2. Metadata tags for Logstash routing
+  fields:
+    log_type: "${LOG_TYPE:api_json}"
+    service_name: "${SERVICE_NAME:unnamed-service}"
+    environment: "${APP_ENV:production}"
+  fields_under_root: true
+
+# 3. Connection to your ELK stack
+output.logstash:
+  hosts: ["${LOGSTASH_HOST:logstash}:${LOGSTASH_PORT:5044}"]
+
+# 4. Clean up the "noise" (Internal Filebeat metadata)
+processors:
+  - drop_fields:
+      fields: ["agent", "ecs", "input", "host"]
+      ignore_missing: true
